@@ -7,7 +7,7 @@ import subprocess
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '2.5.0'
+VERSION = '2.5.1'
 FILES = ['topaz_batch.py', 'topaz_environment.py', 'launcher.py', 'resolve_probe.py',
          'installer_core.py', '使用说明.md', '安装说明.md']
 runtime = ROOT / 'vendor/runtime'

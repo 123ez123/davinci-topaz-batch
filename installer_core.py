@@ -3,14 +3,14 @@ from pathlib import Path
 import argparse, contextlib, hashlib, json, msvcrt, os, shutil, subprocess, sys, time, uuid, zipfile,tempfile
 from topaz_environment import discover, metadata_ok, weights_ok, normalize_resolve, clean_path, PATH_KEYS
 
-VERSION = '2.5.0'
+VERSION = '2.5.1'
 FFMPEG_ARCHIVE = 'ffmpeg-9.0.2-essentials_build.zip'
 FFMPEG_SHA256 = '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba'
 PAYLOAD = Path(__file__).resolve().parent
 DEFAULT_ROOT = Path(os.environ['LOCALAPPDATA']) / 'DaVinciTopazBatch'
 DEFAULT_MENU = Path(os.environ['APPDATA']) / 'Blackmagic Design/DaVinci Resolve/Support/Fusion/Scripts/Utility/Topaz Batch.lua'
 FILES = ['topaz_batch.py', 'topaz_environment.py', 'launcher.py', 'resolve_probe.py', '使用说明.md', '安装说明.md']
-LAUNCHER = '''-- DaVinciTopazBatch portable launcher v2.5.0 (per-user installation).
+LAUNCHER = '''-- DaVinciTopazBatch portable launcher v2.5.1 (per-user installation).
 local root = os.getenv("LOCALAPPDATA") .. "\\\\DaVinciTopazBatch"
 local python = root .. "\\\\runtime\\\\pythonw.exe"
 local script = root .. "\\\\launcher.py"

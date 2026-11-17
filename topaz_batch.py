@@ -223,7 +223,7 @@ class Panel:
                               ui.SpinBox({'ID': f'Param{slot}', 'Minimum': -100, 'Maximum': 100, 'Value': 0, 'Weight': 0.35})])
             parameter_rows.append(ui.HGroup({'Weight': 0}, cells))
         self.win = self.dispatcher.AddWindow(
-            {'ID': WINDOW_ID, 'WindowTitle': 'Topaz 批量高清 · v2.5.0',
+            {'ID': WINDOW_ID, 'WindowTitle': 'Topaz 批量高清 · v2.5.1',
              'Geometry': [120, 50, 1100, 810], 'MinimumSize': [960, 720], 'Events': {'Resize': True, 'Close': True}},
             ui.VGroup({'Spacing': 8}, [
                 ui.HGroup({'ID': 'ContextRow', 'Weight': 0}, [
@@ -273,9 +273,15 @@ class Panel:
                     ]),
                     ui.HGroup({'Weight': 0}, [
                         ui.Label({'Text': '全时间线低清检测', 'Weight': 0}),
-                        ui.ComboBox({'ID': 'MarkColor', 'Weight': 0.6}),
                         ui.Button({'ID': 'QueueLow', 'Text': '检测低于 1080P → 追加队列', 'Weight': 1.4}),
-                        ui.Button({'ID': 'MarkLow', 'Text': '只标记颜色', 'Weight': 0.6}),
+                        ui.Button({'ID': 'MarkLow', 'Text': '低于 1080P 统一标色', 'Weight': 0.8}),
+                    ]),
+                    ui.HGroup({'Weight': 0}, [
+                        ui.Label({'Text': '720P–<1080P', 'Weight': 0}),
+                        ui.ComboBox({'ID': 'MarkColor', 'Weight': 0.6}),
+                        ui.Label({'Text': '低于 720P', 'Weight': 0}),
+                        ui.ComboBox({'ID': 'Mark720Color', 'Weight': 0.6}),
+                        ui.Button({'ID': 'MarkBands', 'Text': '按分辨率分档标色', 'Weight': 1}),
                     ]),
                     ui.Label({'Text': '入队保存当前参数；修改参数后需重新扫描。同源、同参数自动合并为一次高清。',
                               'Weight': 0, 'WordWrap': True}),
@@ -325,7 +331,10 @@ class Panel:
             'SourceOutput': '每个输出文件保存到对应源文件旁，使用新文件名。',
             'Stop': '当前源文件及它的全部回填位置完成后停止，点击开始队列可继续。',
             'Retry': '失败项重新处理，已生成的文件只重试回填。',
-            'MarkLow': '遍历当前时间线全部视频轨道，按源素材短边 < 1080 标色。包含禁用片段，不受上方筛选影响。',
+            'MarkLow': '用第一档选定的颜色统一标记全部源素材短边 <1080 的片段（包含 <720）。包含禁用片段，不受上方筛选影响。',
+            'MarkColor': '720P–<1080P 档的颜色，也用于“低于 1080P 统一标色”。默认紫色。',
+            'MarkBands': '按源视频短边分档：<720 使用第二种颜色，720–<1080 使用第一种颜色；1080 及以上不改色。支持撤销。',
+            'Mark720Color': '低于 720P 的颜色，默认橙色；分档标色时须与另一档不同。',
             'QueueLow': '重新检测并标色，把本次低清片段追加到队列。排除已在队列中的片段，禁用片段不入队；使用当前模型和倍率。',
             'UndoColor': '恢复上次标色前的片段颜色；之后被手动改色的片段会跳过。',
         }.items():
@@ -344,11 +353,16 @@ class Panel:
         self.items['MarkColor'].AddItems([f'{label} {name}' for label, name in MARK_COLORS])
         self.items['MarkColor'].CurrentIndex = next((i for i, (_, name) in enumerate(MARK_COLORS)
                                                     if name == self.config.get('mark_color', 'Purple')), 0)
+        self.items['Mark720Color'].AddItems([f'{label} {name}' for label, name in MARK_COLORS])
+        self.items['Mark720Color'].CurrentIndex = next((i for i, (_, name) in enumerate(MARK_COLORS)
+                                                       if name == self.config.get('mark_720_color', 'Orange')), 1)
+        self.items['QueueLow'].ToolTip = '扫描全部源视频短边 <1080 的片段，包含 <720 和 720–<1080 两档；保留现有颜色，不受轨道或颜色筛选影响。禁用片段不入队。'
         for name, method in [('Refresh', self.refresh), ('Scan', self.scan), ('Remove', self.remove),
                              ('Start', self.start), ('Retry', self.retry), ('Stop', self.request_stop), ('Browse', self.browse),
                              ('StartSelected', self.start_selected),
                              ('Folder', self.open_output), ('Log', self.open_log),
                              ('MarkLow', self.mark_low_resolution), ('QueueLow', self.queue_low_resolution),
+                             ('MarkBands', self.mark_resolution_bands),
                              ('UndoColor', self.undo_color)]:
             self.win.On[name].Clicked = self.guard(method)
         self.win.On.ClosePanel.Clicked = self.guard(self.close)
@@ -442,7 +456,10 @@ class Panel:
         if path:
             self.items['Output'].Text = path
 
-    def mark_low_resolution(self, event=None):
+    def mark_resolution_bands(self, event=None):
+        return self.mark_low_resolution(event, banded=True)
+
+    def mark_low_resolution(self, event=None, banded=False):
         if self.running:
             return set()
         project = self.resolve.GetProjectManager().GetCurrentProject()
@@ -450,28 +467,41 @@ class Panel:
         if not timeline:
             raise RuntimeError('请先打开项目和时间线。')
         color = MARK_COLORS[int(self.items['MarkColor'].CurrentIndex)][1]
+        lower_color = MARK_COLORS[int(self.items['Mark720Color'].CurrentIndex)][1]
+        if banded and color == lower_color:
+            raise RuntimeError('分档标色需要两种不同颜色，请修改其中一档的颜色。')
         matches, unknown, total = find_low_resolution(timeline)
-        changed = [(clip, dict(record, after=color)) for clip, record in matches if record['before'] != color]
+        classified = [(clip, dict(record, after=lower_color if banded and min(record['resolution']) < 720 else color))
+                      for clip, record in matches]
+        changed = [(clip, record) for clip, record in classified if record['before'] != record['after']]
         if changed:
             # Record original colors before the first mutation, for recovery too.
             save_json(self.color_undo_path, {'project_id': project.GetUniqueId(),
                       'timeline_id': timeline.GetUniqueId(), 'changes': [record for _, record in changed]})
         failed = []
         for clip, record in changed:
-            if not clip.SetClipColor(color):
+            if not clip.SetClipColor(record['after']):
                 failed.append(record)
         if changed:
             self.resolve.GetProjectManager().SaveProject()
         self.config['mark_color'] = color
+        self.config['mark_720_color'] = lower_color
         save_json(ROOT / 'settings.json', self.config)
         save_json(ROOT / 'resolution_scan.json', {'timeline': timeline.GetName(), 'total': total,
-                  'matches': [record for _, record in matches], 'unknown': unknown, 'failed': failed})
+                  'mode': 'bands' if banded else 'uniform',
+                  'matches': [record for _, record in classified], 'unknown': unknown, 'failed': failed})
         self.refresh_color_choices(timeline)
         self.set_controls()
         self.items['Context'].Text = f'{project.GetName()}  /  {timeline.GetName()}'
         self.items['Status'].Text = (f'已检查全部 {total} 个视频片段，低于 1080P 共 {len(matches)} 个，'
                                      f'已标为 {color} {len(matches) - len(failed)} 个；'
                                      f'分辨率未知 {len(unknown)} 个，标色失败 {len(failed)} 个。')
+        if banded:
+            low_count = sum(min(record['resolution']) < 720 for _, record in matches)
+            self.items['Status'].Text = (f'已分档检查 {total} 个片段：<720P {low_count} 个 → {lower_color}；'
+                                         f'720P–<1080P {len(matches)-low_count} 个 → {color}。'
+                                         f'分辨率未知 {len(unknown)} 个，标色失败 {len(failed)} 个。'
+                                         '“检测低于 1080P → 追加队列”仍包含以上两档。')
         return {record['clip_id'] for _, record in matches}
 
     def refresh_color_choices(self, timeline):
@@ -495,8 +525,10 @@ class Panel:
                       and self.timeline.GetUniqueId() == timeline.GetUniqueId())
         if self.jobs and not same_queue and any(j['status'] not in ('已回填', '跳过') for j in self.jobs):
             raise RuntimeError('现有未完成队列属于另一时间线，请先完成它或移出队列。')
-        ids = self.mark_low_resolution()
-        summary = self.items['Status'].Text
+        matches, unknown, total = find_low_resolution(timeline)
+        ids = {record['clip_id'] for _, record in matches}
+        summary = (f'已检查全部 {total} 个视频片段，低于 1080P 共 {len(matches)} 个（含低于 720P）；'
+                   f'分辨率未知 {len(unknown)} 个。保留现有颜色。')
         added = self.scan(clip_ids=ids, append=bool(same_queue)) if ids else 0
         self.items['Status'].Text = (f'{summary} 新加入 {added} 项；已在队列或禁用的片段不重复加入。'
                                      '检查后点击“开始全部等待项”。')
@@ -896,7 +928,7 @@ class Panel:
             self.items['MoreSettings'].Checked = False
         elif event and event.get('who') == 'MoreSettings' and self.items['MoreSettings'].Checked:
             self.items['Advanced'].Checked = False
-        for name in ('Track', 'Color', 'Model', 'Scale', 'Scope', 'FPS', 'SourceOutput', 'Auto', 'Output', 'Browse', 'Refresh', 'Scan', 'MarkColor', 'MarkLow', 'QueueLow'):
+        for name in ('Track', 'Color', 'Model', 'Scale', 'Scope', 'FPS', 'SourceOutput', 'Auto', 'Output', 'Browse', 'Refresh', 'Scan', 'MarkColor', 'Mark720Color', 'MarkBands', 'MarkLow', 'QueueLow'):
             self.items[name].Enabled = not self.running
         self.items['UndoColor'].Enabled = not self.running and self.color_undo_path.is_file()
         self.items['Stop'].Enabled = self.running
