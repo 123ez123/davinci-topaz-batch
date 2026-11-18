@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 import uuid
+from fractions import Fraction
 import xml.etree.ElementTree as ET
 from urllib.parse import unquote, urlparse
 
@@ -177,10 +178,86 @@ def group_jobs(jobs):
 
 def mapping_warning(job):
     normal_frames = round(job['duration'] * job['source_fps'] / job['fps'])
-    retimed = abs(normal_frames - (job['source_end'] - job['source_start'])) > 1
-    if retimed and (not job['whole_source'] or job['output_fps'] != job['source_fps']):
-        return '原片段已变速：当前范围/补帧组合只生成文件，需人工完成映射回填；整源且保持源帧率可自动映射。'
+    retimed = job.get('has_time_remap', False) or abs(normal_frames - (job['source_end'] - job['source_start'])) > 1
+    if retimed and not job['whole_source']:
+        return '原片段已变速：片段范围模式只生成文件；请选择整源模式自动映射回填。'
+    if retimed:
+        return '变速片段将保留时间映射回填，完成后需人工检查画面、入出点及变速衔接。'
     return ''
+
+
+REVIEW_NOTICE = '需人工检查：已保留变速／帧率映射，请检查画面、入出点及变速衔接。'
+
+
+def prepare_conform_document(document, job, info):
+    """FCP7 time-remap curves use timeline frames, not native media frames."""
+    clip = document.find('./sequence/media/video/track/clipitem')
+    file = clip.find('file')
+    # Distinct identities prevent XML imports from binding to the original media.
+    clip.set('id', 'topaz-clip-' + job['id'])
+    file.set('id', 'topaz-file-' + job['id'])
+    file.find('pathurl').text = Path(job['output']).as_uri()
+    file.find('name').text = Path(job['output']).name
+    for tag in ('width', 'height'):
+        for node in file.findall('.//' + tag):
+            node.text = str(info[tag])
+    if job['output_fps'] != job['source_fps']:
+        effect = clip.find("filter/effect[effectid='timeremap']")
+        if effect is not None and effect.find("parameter[parameterid='graphdict']") is None:
+            raise RuntimeError('达芬奇未导出完整变速曲线（部分倒放／定格片段），无法安全自动回填；高清文件已保留，请人工对齐。')
+        fps = float(Fraction(info['r_frame_rate']))
+        if abs(fps - job['output_fps']) > .01:
+            raise RuntimeError('高清文件实际帧率与队列不符，已停止映射回填。')
+        nominal = round(fps)
+        ntsc = abs(fps - nominal * 1000 / 1001) < .002
+        for rate in file.findall('.//rate'):
+            rate.find('timebase').text = str(nominal)
+            rate.find('ntsc').text = 'TRUE' if ntsc else 'FALSE'
+        for duration in file.findall('.//duration'):
+            duration.text = str(int(info['nb_frames']))
+
+
+def conform_matches(clip, job):
+    if int(clip.GetDuration()) != job['duration']:
+        return False
+    media = clip.GetMediaPoolItem()
+    if (os.path.normcase(os.path.normpath(media.GetClipProperty('File Path'))) !=
+            os.path.normcase(os.path.normpath(job['output']))):
+        return False
+    if abs(float(media.GetClipProperty('FPS')) - job['output_fps']) > .01:
+        return False
+    first, last = int(clip.GetSourceStartFrame()), int(clip.GetSourceEndFrame())
+    if job['output_fps'] == job['source_fps']:
+        return first == job['source_start'] and abs(last - job['source_end_raw']) <= 1
+    # SDK endpoints are integer samples. Compare in source-time units, allowing
+    # one original sample for rounding; the XML retains the entire original curve.
+    ratio = job['output_fps'] / job['source_fps']
+    return (abs(first / ratio - job['source_start']) <= 1 + 1e-6
+            and abs(last / ratio - job['source_end_raw']) <= 1 + 1e-6)
+
+
+def conform_curve_matches(expected, actual, job):
+    """Reject a lost/changed curve even when its two endpoints happen to match."""
+    selector = "./sequence/media/video/track/clipitem"
+    before, after = expected.find(selector), actual.find(selector)
+    if before is None or after is None:
+        return False
+    for tag in ('in', 'out'):
+        if before.findtext(tag) != after.findtext(tag):
+            return False
+    graph = "filter/effect[effectid='timeremap']/parameter[parameterid='graphdict']"
+    left, right = before.find(graph), after.find(graph)
+    if left is None:
+        return right is None
+    if right is None:
+        return False
+    a = [(float(k.findtext('when')), float(k.findtext('value'))) for k in left.findall('keyframe')]
+    b = [(float(k.findtext('when')), float(k.findtext('value'))) for k in right.findall('keyframe')]
+    # FCP7 round trips quantize the graph by a media sample. Do not accept a
+    # changed knot layout or larger time drift; leave the output for inspection.
+    tolerance = job['fps'] / min(job['source_fps'], job['output_fps']) + 1e-6
+    return bool(a) and len(a) == len(b) and all(
+        abs(x[0] - y[0]) < .001 and abs(x[1] - y[1]) <= tolerance for x, y in zip(a, b))
 
 
 def source_start_matches(candidate, job, first_frame):
@@ -212,6 +289,8 @@ class Panel:
         self.project = None
         self.timeline = None
         self.batch_id = ''
+        self.queue_project_id = None
+        self.queue_timeline_id = None
         self.models = []
         self.render_groups = {}
         ui = self.ui
@@ -223,7 +302,7 @@ class Panel:
                               ui.SpinBox({'ID': f'Param{slot}', 'Minimum': -100, 'Maximum': 100, 'Value': 0, 'Weight': 0.35})])
             parameter_rows.append(ui.HGroup({'Weight': 0}, cells))
         self.win = self.dispatcher.AddWindow(
-            {'ID': WINDOW_ID, 'WindowTitle': 'Topaz 批量高清 · v2.5.1',
+            {'ID': WINDOW_ID, 'WindowTitle': 'Topaz 批量高清 · v2.5.2',
              'Geometry': [120, 50, 1100, 810], 'MinimumSize': [960, 720], 'Events': {'Resize': True, 'Close': True}},
             ui.VGroup({'Spacing': 8}, [
                 ui.HGroup({'ID': 'ContextRow', 'Weight': 0}, [
@@ -251,7 +330,7 @@ class Panel:
                             ui.Label({'Text': '自动模式下，以上六项由 Topaz 估计。', 'Weight': 1.35})])]),
                     ui.HGroup({'ID': 'InterpolationGroup', 'Hidden': True, 'Weight': 0}, [
                         ui.Label({'Text': '补帧模型', 'Weight': 0}), ui.ComboBox({'ID': 'Interpolation', 'Enabled': False}),
-                        ui.Label({'Text': '保持原时长；变速组合的限制会在队列提示。', 'Weight': 1.3}),
+                        ui.Label({'Text': '整源支持变速＋补帧回填；映射完成后需人工检查。', 'Weight': 1.3}),
                     ]),
                     ui.Label({'ID': 'ModelInfo', 'Text': '', 'Hidden': True, 'WordWrap': True, 'Weight': 0}),
                     ui.VGroup({'ID': 'MoreSettingsGroup', 'Hidden': True, 'Weight': 0}, [
@@ -647,6 +726,8 @@ class Panel:
                 job['source_signature'] = source_signature(job['source'])
             job['render_key'] = render_key(job)
         self.project, self.timeline = project, timeline
+        self.queue_project_id = project.GetUniqueId()
+        self.queue_timeline_id = timeline.GetUniqueId()
         self.items['Context'].Text = f'{project.GetName()}  /  {timeline.GetName()}'
         if not existing:
             self.batch_id = time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:4]
@@ -733,6 +814,9 @@ class Panel:
         summary = (f'{len(self.jobs)} 个片段 / {len(processing_groups)} 个可处理源文件　·　已回填 {counts["已回填"]}　'
                    f'等待 {counts["等待"]}　处理中 {active}　待回填 {counts["待回填"]}　失败 {counts["失败"]}　跳过 {counts["跳过"]}'
                    if self.jobs else '队列为空：先设置参数，再扫描筛选片段或检测低清片段。')
+        review = sum(j['status'] == '已回填' and j.get('manual_review', False) for j in self.jobs)
+        if review:
+            summary += f'　·　需人工检查 {review} 处（变速／帧率映射）'
         self.set_ui('QueueSummary', 'Text', summary)
         self.update_actions()
 
@@ -837,8 +921,12 @@ class Panel:
 
     def persist(self):
         if self.project and self.timeline:
-            save_json(self.state_path, {'project_id': self.project.GetUniqueId(),
-                                       'timeline_id': self.timeline.GetUniqueId(), 'batch_id': self.batch_id,
+            project_id = getattr(self, 'queue_project_id', None) or self.project.GetUniqueId()
+            timeline_id = getattr(self, 'queue_timeline_id', None) or self.timeline.GetUniqueId()
+            if not project_id or not timeline_id:
+                raise RuntimeError('目标项目已关闭且缺少队列标识，保留已有队列文件，请重新打开目标项目。')
+            save_json(self.state_path, {'project_id': project_id,
+                                       'timeline_id': timeline_id, 'batch_id': self.batch_id,
                                        'jobs': self.jobs})
 
     def restore_queue(self, event=None):
@@ -853,6 +941,7 @@ class Panel:
         if not timeline:
             return
         self.project, self.timeline, self.batch_id = project, timeline, state['batch_id']
+        self.queue_project_id, self.queue_timeline_id = state['project_id'], state['timeline_id']
         self.jobs = state['jobs']
         for job in self.jobs:
             job.setdefault('process_frames', job['duration'])
@@ -1165,7 +1254,8 @@ class Panel:
             for item in self.timeline.GetItemListInTrack('video', track):
                 markers = item.GetMarkers() or {}
                 if any(marker.get('customData') == job['id'] for marker in markers.values()):
-                    job['returned_id'], job['status'], job['detail'] = item.GetUniqueId(), '已回填', ''
+                    job['returned_id'], job['status'] = item.GetUniqueId(), '已回填'
+                    job['detail'] = REVIEW_NOTICE if job.get('manual_review') else ''
                     return
                 if item.GetUniqueId() == job['clip_id']:
                     source = item
@@ -1175,6 +1265,14 @@ class Panel:
                 or int(source.GetSourceEndFrame()) != job['source_end_raw']
                 or source.GetMediaPoolItem().GetClipProperty('File Path') != job['source']):
             raise RuntimeError('原片段已移动、修剪或删除，输出保留；重新扫描当前时间线。')
+        if job['whole_source']:
+            # Also detect speed ramps whose average speed is 100%; endpoints
+            # alone cannot distinguish them from an ordinary clip.
+            self.capture_conforms([job])
+            if not job.get('conform_template'):
+                raise RuntimeError(job.get('conform_error', '无法核对源片段时间映射，高清文件已保留。'))
+            template = ET.parse(job['conform_template'])
+            job['has_time_remap'] = template.find(".//effect[effectid='timeremap']") is not None
         name = f'Topaz V{job["track"]} · {self.batch_id}'
         track = next((i for i in range(1, self.timeline.GetTrackCount('video') + 1)
                       if self.timeline.GetTrackName('video', i) == name), None)
@@ -1204,7 +1302,7 @@ class Panel:
             if job['whole_source'] and job.get('source_left_offset') is not None:
                 first_frame = round(job['source_left_offset'] * job['output_fps'] / job['fps'])
             original_frames = round(job['duration'] * job['source_fps'] / job['fps'])
-            retimed = abs(original_frames - (job['source_end'] - job['source_start'])) > 1
+            retimed = job.get('has_time_remap', False) or abs(original_frames - (job['source_end'] - job['source_start'])) > 1
             item = None
             if not retimed:
                 # Mixed frame rates quantize source endpoints differently in Resolve.
@@ -1234,16 +1332,21 @@ class Panel:
                     raise RuntimeError('时间映射片段回填失败，高清文件已保留。')
                 item = added[0]
                 job['return_mode'] = '保留时间映射'
+                job['manual_review'] = True
                 if int(item.GetStart()) != job['start'] or int(item.GetDuration()) != job['duration']:
                     self.timeline.DeleteClips([item], False)
                     raise RuntimeError('时间映射回填帧位或长度校验失败。')
-            if not item.AddMarker(0, 'Cyan', 'Topaz ' + job['model'], size_label(job), 1, job['id']):
+            notice = REVIEW_NOTICE if job.get('manual_review') else ''
+            if not item.AddMarker(0, 'Yellow' if notice else 'Cyan',
+                                  'Topaz · 需人工检查' if notice else 'Topaz ' + job['model'],
+                                  size_label(job) + ('\n' + notice if notice else ''), 1, job['id']):
                 self.timeline.DeleteClips([item], False)
                 raise RuntimeError('无法写入回填标记，已撤销此片段。')
             job['returned_id'] = item.GetUniqueId()
             if job['color'] != '无颜色':
                 item.SetClipColor(job['color'])
-            job['status'], job['detail'] = '已回填', ('保留变速／帧率映射' if job.get('return_mode') == '保留时间映射' else '')
+            job['status'], job['detail'] = '已回填', notice
+            job['return_warning'] = notice
             self.resolve.GetProjectManager().SaveProject()
         finally:
             if previous_timeline:
@@ -1262,9 +1365,7 @@ class Panel:
                 raise RuntimeError('时间线备份文件不完整，队列尚未启动。')
 
     def capture_conforms(self, jobs):
-        needed = [job for job in jobs if job['whole_source'] and job['output_fps'] == job['source_fps']
-                  and (job['fps'] != job['source_fps'] or
-                       abs(job['duration'] - (job['source_end'] - job['source_start'])) > 1)
+        needed = [job for job in jobs if job['whole_source']
                   and not (job.get('conform_template') and Path(job['conform_template']).is_file())]
         if not needed:
             return
@@ -1297,6 +1398,8 @@ class Panel:
             if selected is None:
                 job['conform_error'] = '无法匹配源片段的时间映射，高清文件会保留供检查。'
                 continue
+            job['has_time_remap'] = selected.find("filter/effect[effectid='timeremap']") is not None
+            job['return_warning'] = mapping_warning(job)
             selected.find('start').text = '0'
             selected.find('end').text = str(job['duration'])
             for node in list(selected):
@@ -1322,27 +1425,20 @@ class Panel:
             job['conform_template'] = str(path)
 
     def conform_timeline(self, job):
-        if not job['whole_source'] or job['output_fps'] != job['source_fps']:
-            raise RuntimeError('该变速／帧率组合需用整源、保持源帧率模式回填，高清文件已保留。')
+        if not job['whole_source']:
+            raise RuntimeError('变速映射回填需要整源模式，高清文件已保留。')
         for index in range(1, self.project.GetTimelineCount() + 1):
             timeline = self.project.GetTimelineByIndex(index)
             if timeline.GetUniqueId() == job.get('conform_timeline_id'):
                 clips = timeline.GetItemListInTrack('video', 1)
-                if (len(clips) == 1 and int(clips[0].GetSourceStartFrame()) == job['source_start']
-                        and abs(int(clips[0].GetSourceEndFrame()) - job['source_end_raw']) <= 1
-                        and int(clips[0].GetDuration()) == job['duration']):
+                if len(clips) == 1 and conform_matches(clips[0], job):
                     return timeline
         self.capture_conforms([job])
         if not job.get('conform_template'):
             raise RuntimeError(job.get('conform_error', '缺少源时间映射信息。'))
         document = ET.parse(job['conform_template'])
-        file = document.find('./sequence/media/video/track/clipitem/file')
-        file.find('pathurl').text = Path(job['output']).as_uri()
-        file.find('name').text = Path(job['output']).name
         info = probe(self.config, job['output'])
-        for tag in ('width', 'height'):
-            for node in file.findall('.//' + tag):
-                node.text = str(info[tag])
+        prepare_conform_document(document, job, info)
         path = Path(job['conform_template']).with_suffix('.output.xml')
         document.write(path, encoding='utf-8', xml_declaration=True)
         pool = self.project.GetMediaPool()
@@ -1372,9 +1468,13 @@ class Panel:
                 if imported_id not in {clip.GetUniqueId() for clip in subfolder.GetClipList()}:
                     raise RuntimeError('映射未导入预期的专用素材夹，已停止回填。')
                 clips = candidate.GetItemListInTrack('video', 1)
-                valid = (len(clips) == 1 and int(clips[0].GetDuration()) == job['duration']
-                         and int(clips[0].GetSourceStartFrame()) == job['source_start']
-                         and abs(int(clips[0].GetSourceEndFrame()) - job['source_end_raw']) <= 1)
+                valid = len(clips) == 1 and conform_matches(clips[0], job)
+                if valid and job['output_fps'] != job['source_fps']:
+                    check_path = candidate_path.with_suffix('.verified.xml')
+                    if not (candidate.Export(str(check_path), self.resolve.EXPORT_FCP_7_XML)
+                            and conform_curve_matches(tree, ET.parse(check_path), job)):
+                        candidate.SetName('Topaz 映射待检查 ' + job['id'][:8])
+                        raise RuntimeError('变速曲线校验未通过，未回填；高清文件与映射已保留供检查。')
                 actual_in = int(clips[0].GetSourceStartFrame()) if clips else None
                 if not valid:
                     # Keep rejected candidates in the helper bin. Never delete timelines.
@@ -1385,7 +1485,8 @@ class Panel:
             if timeline is None and actual_in is not None:
                 # Resolve's FCP7 import quantizes subframe source positions. Keep
                 # the curve slope and calibrate only its subframe origin.
-                sign = 1 if job['source_start'] > actual_in else -1
+                expected_in = job['source_start'] * job['output_fps'] / job['source_fps']
+                sign = 1 if expected_in > actual_in else -1
                 graph_path = "./sequence/media/video/track/clipitem/filter/effect[effectid='timeremap']/parameter[parameterid='graphdict']"
                 has_graph = document.find(graph_path) is not None
                 offsets = [sign * x for x in ([0.25, 0.5, 0.75, 1, 1.5, 2] if has_graph else [1, 2, 3])]
@@ -1394,7 +1495,7 @@ class Panel:
                     if has_graph:
                         graph = adjusted.find(graph_path)
                         for value in graph.findall('./keyframe/value'):
-                            value.text = str(float(value.text) + offset * job['fps'] / job['source_fps'])
+                            value.text = str(float(value.text) + offset * job['fps'] / job['output_fps'])
                     else:
                         clip = adjusted.find('./sequence/media/video/track/clipitem')
                         for tag in ('in', 'out'):

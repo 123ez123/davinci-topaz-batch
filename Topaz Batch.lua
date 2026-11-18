@@ -1,4 +1,4 @@
--- DaVinciTopazBatch portable launcher v2.5.1 (per-user installation).
+-- DaVinciTopazBatch portable launcher v2.5.2 (per-user installation).
 local root = os.getenv("LOCALAPPDATA") .. "\\DaVinciTopazBatch"
 local python = root .. "\\runtime\\pythonw.exe"
 local script = root .. "\\launcher.py"

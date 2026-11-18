@@ -25,7 +25,7 @@ class SetupWindow : Form {
 
     public SetupWindow(string folder) {
         payload = folder;
-        Text = "Topaz 批量高清 · Windows 离线安装器 v2.5.1";
+        Text = "Topaz 批量高清 · Windows 离线安装器 v2.5.2";
         Font = new Font("Microsoft YaHei UI", 9F);
         ClientSize = new Size(780, 640); MinimumSize = new Size(760, 660);
         StartPosition = FormStartPosition.CenterScreen;
